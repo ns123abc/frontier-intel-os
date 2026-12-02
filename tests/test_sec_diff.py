@@ -5,11 +5,13 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_PATH = (
     Path(__file__).resolve().parents[1]
@@ -68,6 +70,17 @@ def _write_mock_edgar(
         )
 
 
+def _run_cli(args: list[str], env_overrides: dict[str, str] | None = None) -> tuple[int, dict]:
+    buf = io.StringIO()
+    env = {k: v for k, v in os.environ.items() if k != "FRONTIER_WATCHLIST_CIKS"}
+    if env_overrides:
+        env.update(env_overrides)
+    with mock.patch.dict(os.environ, env, clear=True):
+        with redirect_stdout(buf):
+            rc = sec_diff.main(args)
+    return rc, json.loads(buf.getvalue())
+
+
 class TestSecDiff(unittest.TestCase):
     def test_default_watchlist_never_fabricates_new_ciks(self) -> None:
         self.assertEqual(
@@ -116,7 +129,6 @@ class TestSecDiff(unittest.TestCase):
             mock_dir.mkdir()
             state_file = tmp_path / "state.json"
 
-            # Run 1: Initial 8-K baseline for TSLA + dynamic ticker lookup for SPCX
             _write_mock_edgar(
                 mock_dir,
                 cik="0001318605",
@@ -156,65 +168,60 @@ class TestSecDiff(unittest.TestCase):
                 },
             )
 
-            # Dry-run should NOT create state file
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc = sec_diff.main(
-                    [
-                        "--watchlist",
-                        "TSLA,SPCX,ANT",
-                        "--mock-dir",
-                        str(mock_dir),
-                        "--state-file",
-                        str(state_file),
-                        "--dry-run",
-                        "--json",
-                    ]
-                )
-            self.assertEqual(rc, 0)
+            # Dry-run with unresolved ANT returns degraded (exit 2) and does NOT create state file
+            rc, dry_report = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA,SPCX,ANT",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_file),
+                    "--dry-run",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(dry_report["status"], "degraded")
             self.assertFalse(state_file.exists())
-            dry_report = json.loads(buf.getvalue())
             self.assertTrue(dry_report["dry_run"])
             self.assertEqual(dry_report["unresolved_tickers"], ["ANT"])
+            self.assertEqual(dry_report["unresolved_count"], 1)
             self.assertEqual(dry_report["filings_processed"], 2)
             self.assertEqual(dry_report["max_severity"], "HIGH")
             self.assertTrue(dry_report["swarm_trigger_recommended"])
 
-            # Non-dry run persists state
-            buf_run1 = io.StringIO()
-            with redirect_stdout(buf_run1):
-                rc1 = sec_diff.main(
-                    [
-                        "--watchlist",
-                        "TSLA,SPCX",
-                        "--mock-dir",
-                        str(mock_dir),
-                        "--state-file",
-                        str(state_file),
-                        "--json",
-                    ]
-                )
+            # Non-dry run with all resolved tickers succeeds (exit 0, status ok) and persists state
+            rc1, run1_report = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA,SPCX",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_file),
+                    "--json",
+                ]
+            )
             self.assertEqual(rc1, 0)
+            self.assertEqual(run1_report["status"], "ok")
             self.assertTrue(state_file.exists())
-            run1_report = json.loads(buf_run1.getvalue())
             self.assertEqual(run1_report["filings_processed"], 2)
 
-            # Re-running with no new filings yields 0 processed filings
-            buf_repeat = io.StringIO()
-            with redirect_stdout(buf_repeat):
-                rc_rep = sec_diff.main(
-                    [
-                        "--watchlist",
-                        "TSLA,SPCX",
-                        "--mock-dir",
-                        str(mock_dir),
-                        "--state-file",
-                        str(state_file),
-                        "--json",
-                    ]
-                )
+            # Re-running with no new filings yields 0 processed filings and exit 0
+            rc_rep, repeat_report = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA,SPCX",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_file),
+                    "--json",
+                ]
+            )
             self.assertEqual(rc_rep, 0)
-            repeat_report = json.loads(buf_repeat.getvalue())
+            self.assertEqual(repeat_report["status"], "ok")
             self.assertEqual(repeat_report["filings_processed"], 0)
             self.assertEqual(repeat_report["alerts"], [])
 
@@ -248,21 +255,19 @@ class TestSecDiff(unittest.TestCase):
                 },
             )
 
-            buf_run2 = io.StringIO()
-            with redirect_stdout(buf_run2):
-                rc2 = sec_diff.main(
-                    [
-                        "--watchlist",
-                        "TSLA",
-                        "--mock-dir",
-                        str(mock_dir),
-                        "--state-file",
-                        str(state_file),
-                        "--json",
-                    ]
-                )
+            rc2, run2_report = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_file),
+                    "--json",
+                ]
+            )
             self.assertEqual(rc2, 0)
-            run2_report = json.loads(buf_run2.getvalue())
+            self.assertEqual(run2_report["status"], "ok")
             self.assertEqual(run2_report["filings_processed"], 1)
             self.assertEqual(run2_report["max_severity"], "CRITICAL")
             alert = run2_report["alerts"][0]
@@ -279,13 +284,431 @@ class TestSecDiff(unittest.TestCase):
                 }.issubset(trig_ids)
             )
 
-    def test_explicit_cik_override_for_ant(self) -> None:
+    def test_fix1_truncated_diff_scores_full_added_lines_and_unchanged_filing_no_false_alert(
+        self,
+    ) -> None:
+        """Regression for Bugbot #1: truncated display diffs still score late triggers,
+        and unchanged filings against a prior baseline never fall back to plain_text."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             mock_dir = tmp_path / "mock_sec"
             mock_dir.mkdir()
             state_file = tmp_path / "state.json"
 
+            # Baseline filing v1 already contains a CRITICAL trigger
+            v1_html = (
+                "<html><body>"
+                "<p>Baseline filing discussing Special Committee review.</p>"
+                "<p>Prior disclosure noted Nasdaq Rule 5640 and ASC 805 considerations.</p>"
+                "</body></html>"
+            )
+            _write_mock_edgar(
+                mock_dir,
+                cik="0001318605",
+                filings=[
+                    {
+                        "form": "8-K",
+                        "accessionNumber": "0001628280-26-010001",
+                        "filingDate": "2026-12-01",
+                        "primaryDocument": "v1.htm",
+                    }
+                ],
+                documents={"0001628280-26-010001_v1.htm": v1_html},
+            )
+            rc1, rep1 = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_file),
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rep1["max_severity"], "CRITICAL")
+
+            # Filing v2 has IDENTICAL text to v1 -> 0 added lines -> MUST score NONE (not CRITICAL!)
+            _write_mock_edgar(
+                mock_dir,
+                cik="0001318605",
+                filings=[
+                    {
+                        "form": "8-K",
+                        "accessionNumber": "0001628280-26-010002",
+                        "filingDate": "2026-12-02",
+                        "primaryDocument": "v2.htm",
+                    },
+                    {
+                        "form": "8-K",
+                        "accessionNumber": "0001628280-26-010001",
+                        "filingDate": "2026-12-01",
+                        "primaryDocument": "v1.htm",
+                    },
+                ],
+                documents={"0001628280-26-010002_v2.htm": v1_html},
+            )
+            rc2, rep2 = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_file),
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(rep2["filings_processed"], 1)
+            self.assertEqual(rep2["alerts"][0]["added_lines"], 0)
+            self.assertEqual(rep2["alerts"][0]["score"], 0)
+            self.assertEqual(rep2["alerts"][0]["severity"], "NONE")
+            self.assertEqual(rep2["alerts"][0]["triggers"], [])
+            self.assertFalse(rep2["swarm_trigger_recommended"])
+
+            # Filing v3 adds 60 benign lines then a CRITICAL trigger at line 65; display capped at 15 lines
+            benign_paragraphs = "".join(
+                f"<p>Routine operational paragraph number {i}.</p>" for i in range(60)
+            )
+            v3_html = (
+                "<html><body>"
+                "<p>Baseline filing discussing Special Committee review.</p>"
+                "<p>Prior disclosure noted Nasdaq Rule 5640 and ASC 805 considerations.</p>"
+                f"{benign_paragraphs}"
+                "<p>LATE TRIGGER: Definitive merger agreement sets 3.7x exchange ratio with HSR and CFIUS review.</p>"
+                "</body></html>"
+            )
+            _write_mock_edgar(
+                mock_dir,
+                cik="0001318605",
+                filings=[
+                    {
+                        "form": "8-K",
+                        "accessionNumber": "0001628280-26-010003",
+                        "filingDate": "2026-12-03",
+                        "primaryDocument": "v3.htm",
+                    },
+                    {
+                        "form": "8-K",
+                        "accessionNumber": "0001628280-26-010002",
+                        "filingDate": "2026-12-02",
+                        "primaryDocument": "v2.htm",
+                    },
+                ],
+                documents={"0001628280-26-010003_v3.htm": v3_html},
+            )
+            rc3, rep3 = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_file),
+                    "--max-diff-lines",
+                    "15",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc3, 0)
+            alert3 = rep3["alerts"][0]
+            self.assertTrue(alert3["diff_truncated"])
+            self.assertNotIn("LATE TRIGGER", alert3["unified_diff"])
+            self.assertEqual(alert3["severity"], "CRITICAL")
+            trig_ids = {t["rule_id"] for t in alert3["triggers"]}
+            self.assertIn("merger_ratio", trig_ids)
+            self.assertIn("hsr_cfius_samr", trig_ids)
+
+    def test_fix2_filing_burst_exceeding_limit_is_never_dropped(self) -> None:
+        """Regression for Bugbot #2: filter seen_accessions BEFORE limit_per_ticker,
+        processing unseen filings oldest-first across consecutive runs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mock_dir = tmp_path / "mock_sec"
+            mock_dir.mkdir()
+            state_file = tmp_path / "state.json"
+
+            # 5 unseen filings newest-first (acc-05 down to acc-01), with critical alert on acc-05
+            filings = [
+                {
+                    "form": "8-K",
+                    "accessionNumber": f"0001628280-26-02000{i}",
+                    "filingDate": f"2026-12-0{i}",
+                    "primaryDocument": f"f{i}.htm",
+                }
+                for i in (5, 4, 3, 2, 1)
+            ]
+            docs = {
+                f"0001628280-26-02000{i}_f{i}.htm": (
+                    f"<html><body><p>Routine note {i}.</p></body></html>"
+                    if i < 5
+                    else "<html><body><p>Routine note 5. Definitive 3.7x exchange ratio merger agreement.</p></body></html>"
+                )
+                for i in (1, 2, 3, 4, 5)
+            }
+            _write_mock_edgar(mock_dir, cik="0001318605", filings=filings, documents=docs)
+
+            base_args = [
+                "--watchlist",
+                "TSLA",
+                "--mock-dir",
+                str(mock_dir),
+                "--state-file",
+                str(state_file),
+                "--limit-per-ticker",
+                "2",
+                "--json",
+            ]
+
+            rc1, r1 = _run_cli(base_args)
+            self.assertEqual(rc1, 0)
+            self.assertEqual([a["accession_number"] for a in r1["alerts"]], [
+                "0001628280-26-020001",
+                "0001628280-26-020002",
+            ])
+            self.assertEqual(r1["remaining_unseen_filings"], 3)
+
+            rc2, r2 = _run_cli(base_args)
+            self.assertEqual(rc2, 0)
+            self.assertEqual([a["accession_number"] for a in r2["alerts"]], [
+                "0001628280-26-020003",
+                "0001628280-26-020004",
+            ])
+            self.assertEqual(r2["remaining_unseen_filings"], 1)
+
+            rc3, r3 = _run_cli(base_args)
+            self.assertEqual(rc3, 0)
+            self.assertEqual([a["accession_number"] for a in r3["alerts"]], [
+                "0001628280-26-020005",
+            ])
+            self.assertEqual(r3["remaining_unseen_filings"], 0)
+            self.assertEqual(r3["max_severity"], "CRITICAL")
+
+            rc4, r4 = _run_cli(base_args)
+            self.assertEqual(rc4, 0)
+            self.assertEqual(r4["filings_processed"], 0)
+
+    def test_fix3_long_baseline_no_spurious_tail_diff(self) -> None:
+        """Regression for Bugbot #3: >200k-char filings persist full text by default,
+        and explicit --max-snapshot-chars caps both sides symmetrically."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mock_dir = tmp_path / "mock_sec"
+            mock_dir.mkdir()
+
+            # Build >210,000-char filing with a trigger in the tail past 200,000 chars
+            filler = "<p>" + ("A" * 1000) + "</p>\n"
+            long_html = (
+                "<html><body>"
+                + (filler * 210)
+                + "<p>Tail clause mentioning ASC 805 and Nasdaq Rule 5640.</p>"
+                + "</body></html>"
+            )
+
+            # Case A: Default uncapped full persistence
+            state_uncapped = tmp_path / "state_uncapped.json"
+            _write_mock_edgar(
+                mock_dir,
+                cik="0001318605",
+                filings=[
+                    {
+                        "form": "10-Q",
+                        "accessionNumber": "0001628280-26-030001",
+                        "filingDate": "2026-10-22",
+                        "primaryDocument": "long1.htm",
+                    }
+                ],
+                documents={"0001628280-26-030001_long1.htm": long_html},
+            )
+            rc1, r1 = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_uncapped),
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc1, 0)
+            self.assertFalse(r1["alerts"][0]["truncated"])
+
+            # Re-file identical >210k text under a new accession -> 0 spurious tail additions!
+            _write_mock_edgar(
+                mock_dir,
+                cik="0001318605",
+                filings=[
+                    {
+                        "form": "10-Q",
+                        "accessionNumber": "0001628280-26-030002",
+                        "filingDate": "2026-10-25",
+                        "primaryDocument": "long2.htm",
+                    },
+                    {
+                        "form": "10-Q",
+                        "accessionNumber": "0001628280-26-030001",
+                        "filingDate": "2026-10-22",
+                        "primaryDocument": "long1.htm",
+                    },
+                ],
+                documents={"0001628280-26-030002_long2.htm": long_html},
+            )
+            rc2, r2 = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_uncapped),
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(r2["alerts"][0]["added_lines"], 0)
+            self.assertEqual(r2["alerts"][0]["score"], 0)
+            self.assertFalse(r2["alerts"][0]["truncated"])
+
+            # Case B: Symmetric cap via --max-snapshot-chars 50000
+            state_capped = tmp_path / "state_capped.json"
+            _write_mock_edgar(
+                mock_dir,
+                cik="0001318605",
+                filings=[
+                    {
+                        "form": "10-Q",
+                        "accessionNumber": "0001628280-26-030001",
+                        "filingDate": "2026-10-22",
+                        "primaryDocument": "long1.htm",
+                    }
+                ],
+                documents={"0001628280-26-030001_long1.htm": long_html},
+            )
+            rc3, r3 = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_capped),
+                    "--max-snapshot-chars",
+                    "50000",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc3, 0)
+            self.assertTrue(r3["alerts"][0]["truncated"])
+
+            _write_mock_edgar(
+                mock_dir,
+                cik="0001318605",
+                filings=[
+                    {
+                        "form": "10-Q",
+                        "accessionNumber": "0001628280-26-030002",
+                        "filingDate": "2026-10-25",
+                        "primaryDocument": "long2.htm",
+                    },
+                    {
+                        "form": "10-Q",
+                        "accessionNumber": "0001628280-26-030001",
+                        "filingDate": "2026-10-22",
+                        "primaryDocument": "long1.htm",
+                    },
+                ],
+                documents={"0001628280-26-030002_long2.htm": long_html},
+            )
+            rc4, r4 = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_capped),
+                    "--max-snapshot-chars",
+                    "50000",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc4, 0)
+            self.assertTrue(r4["alerts"][0]["truncated"])
+            self.assertEqual(r4["alerts"][0]["added_lines"], 0)
+            self.assertEqual(r4["alerts"][0]["score"], 0)
+
+    def test_fix4_total_and_partial_fetch_failures_return_nonzero_and_status(self) -> None:
+        """Regression for Bugbot #4: outages must never exit 0 or report status=ok."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mock_dir = tmp_path / "empty_mock_sec"
+            mock_dir.mkdir()
+            state_file = tmp_path / "state.json"
+
+            # All fetches fail (no CIK files present in mock_dir)
+            rc_err, rep_err = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA,NVDA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_file),
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_err, 2)
+            self.assertEqual(rep_err["status"], "error")
+            self.assertEqual(rep_err["tickers_succeeded"], 0)
+            self.assertEqual(rep_err["error_count"], 2)
+
+            # Partial failure: TSLA succeeds, NVDA fails -> degraded + exit 2
+            _write_mock_edgar(
+                mock_dir,
+                cik="0001318605",
+                filings=[],
+                documents={},
+            )
+            rc_deg, rep_deg = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA,NVDA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_file),
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_deg, 2)
+            self.assertEqual(rep_deg["status"], "degraded")
+            self.assertEqual(rep_deg["tickers_succeeded"], 1)
+            self.assertEqual(rep_deg["error_count"], 1)
+
+    def test_fix5_env_watchlist_ciks_and_cli_override_precedence(self) -> None:
+        """Regression for Bugbot #5: FRONTIER_WATCHLIST_CIKS supports TICKER:CIK and JSON,
+        with --cik CLI overriding env vars."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mock_dir = tmp_path / "mock_sec"
+            mock_dir.mkdir()
+
+            _write_mock_edgar(
+                mock_dir,
+                cik="0001181412",
+                filings=[
+                    {
+                        "form": "8-K",
+                        "accessionNumber": "0001628280-26-040001",
+                        "filingDate": "2026-12-01",
+                        "primaryDocument": "spcx.htm",
+                    }
+                ],
+                documents={"0001628280-26-040001_spcx.htm": "<html><body><p>Starbase update.</p></body></html>"},
+            )
             _write_mock_edgar(
                 mock_dir,
                 cik="0002130357",
@@ -294,37 +717,70 @@ class TestSecDiff(unittest.TestCase):
                         "form": "424B4",
                         "accessionNumber": "0001628280-26-074944",
                         "filingDate": "2026-11-19",
-                        "primaryDocument": "anthropicpbc-424b4.htm",
+                        "primaryDocument": "ant.htm",
                     }
                 ],
                 documents={
-                    "0001628280-26-074944_anthropicpbc-424b4.htm": (
-                        "<html><body><p>SpaceX.AI agreement includes mutual 90-day written notice after non-cancelable period.</p></body></html>"
+                    "0001628280-26-074944_ant.htm": (
+                        "<html><body><p>SpaceX.AI agreement includes mutual 90-day written notice.</p></body></html>"
                     )
                 },
             )
 
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc = sec_diff.main(
-                    [
-                        "--watchlist",
-                        "ANT",
-                        "--cik",
-                        "ANT=2130357",
-                        "--mock-dir",
-                        str(mock_dir),
-                        "--state-file",
-                        str(state_file),
-                        "--json",
-                    ]
-                )
-            self.assertEqual(rc, 0)
-            report = json.loads(buf.getvalue())
-            self.assertEqual(report["unresolved_tickers"], [])
-            self.assertEqual(report["filings_processed"], 1)
-            self.assertEqual(report["alerts"][0]["cik"], "0002130357")
-            self.assertEqual(report["alerts"][0]["triggers"][0]["rule_id"], "ninety_day_clause")
+            # 1) Colon-delimited env var format: TICKER:CIK,TICKER2:CIK2
+            rc_colon, rep_colon = _run_cli(
+                [
+                    "--watchlist",
+                    "SPCX,ANT",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(tmp_path / "state_colon.json"),
+                    "--json",
+                ],
+                env_overrides={"FRONTIER_WATCHLIST_CIKS": "SPCX:0001181412,ANT:2130357"},
+            )
+            self.assertEqual(rc_colon, 0)
+            self.assertEqual(rep_colon["status"], "ok")
+            self.assertEqual(rep_colon["unresolved_tickers"], [])
+            self.assertEqual(rep_colon["filings_processed"], 2)
+
+            # 2) JSON object env var format
+            rc_json, rep_json = _run_cli(
+                [
+                    "--watchlist",
+                    "SPCX,ANT",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(tmp_path / "state_json.json"),
+                    "--json",
+                ],
+                env_overrides={"FRONTIER_WATCHLIST_CIKS": '{"SPCX": "0001181412", "ANT": "0002130357"}'},
+            )
+            self.assertEqual(rc_json, 0)
+            self.assertEqual(rep_json["status"], "ok")
+            self.assertEqual(rep_json["filings_processed"], 2)
+
+            # 3) CLI --cik overrides env var
+            rc_override, rep_override = _run_cli(
+                [
+                    "--watchlist",
+                    "ANT",
+                    "--cik",
+                    "ANT:2130357",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(tmp_path / "state_override.json"),
+                    "--json",
+                ],
+                env_overrides={"FRONTIER_WATCHLIST_CIKS": "ANT:9999999999"},
+            )
+            self.assertEqual(rc_override, 0)
+            self.assertEqual(rep_override["status"], "ok")
+            self.assertEqual(rep_override["alerts"][0]["cik"], "0002130357")
+            self.assertEqual(rep_override["alerts"][0]["triggers"][0]["rule_id"], "ninety_day_clause")
 
 
 if __name__ == "__main__":

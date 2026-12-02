@@ -28,7 +28,7 @@ from typing import Any
 
 # Established issuers with verified permanent SEC CIKs.
 # Newly-listed or private entities (e.g., SPCX, ANT) are NEVER fabricated here;
-# resolve them live via SEC company_tickers.json or pass explicit --cik mappings.
+# resolve them live via SEC company_tickers.json or pass explicit FRONTIER_WATCHLIST_CIKS / --cik.
 DEFAULT_WATCHLIST_CIKS: dict[str, str] = {
     "TSLA": "0001318605",
     "NVDA": "0001045810",
@@ -54,6 +54,7 @@ SEC_ARCHIVES_URL = "https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nodas
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 DEFAULT_USER_AGENT = "FrontierIntelOS/1.0 (research@frontier-intel-os.local)"
 DEFAULT_STATE_FILE = ".sec_diff_state.json"
+ENV_WATCHLIST_CIKS = "FRONTIER_WATCHLIST_CIKS"
 
 
 @dataclass(frozen=True)
@@ -297,17 +298,59 @@ def normalize_cik(cik: str | int) -> str:
     return digits.zfill(10)
 
 
+def _split_ticker_cik_pair(item: str, source_label: str) -> tuple[str, str]:
+    sep = ":" if ":" in item else ("=" if "=" in item else None)
+    if sep is None:
+        raise ValueError(f"Invalid {source_label} entry {item!r}; expected TICKER:CIK or TICKER=CIK")
+    ticker, cik = item.split(sep, 1)
+    ticker_clean = ticker.strip().upper()
+    if not ticker_clean:
+        raise ValueError(f"Empty ticker in {source_label} entry {item!r}")
+    return ticker_clean, normalize_cik(cik)
+
+
+def parse_env_watchlist_ciks(raw_value: str | None) -> dict[str, str]:
+    """Parse FRONTIER_WATCHLIST_CIKS env var.
+
+    Supports:
+    - JSON object: '{"SPCX": "0001181412", "ANT": "0002130357"}'
+    - Delimited pairs: 'SPCX:0001181412,ANT:0002130357' (or 'SPCX=...,ANT=...')
+    """
+    if not raw_value or not raw_value.strip():
+        return {}
+
+    text = raw_value.strip()
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in {ENV_WATCHLIST_CIKS}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{ENV_WATCHLIST_CIKS} JSON must be an object mapping TICKER -> CIK")
+        result: dict[str, str] = {}
+        for k, v in parsed.items():
+            ticker_clean = str(k).strip().upper()
+            if not ticker_clean:
+                raise ValueError(f"Empty ticker key in {ENV_WATCHLIST_CIKS}")
+            result[ticker_clean] = normalize_cik(v)
+        return result
+
+    result = {}
+    for raw_item in text.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        ticker, cik10 = _split_ticker_cik_pair(item, ENV_WATCHLIST_CIKS)
+        result[ticker] = cik10
+    return result
+
+
 def parse_cik_overrides(raw_overrides: list[str]) -> dict[str, str]:
-    """Parse CLI --cik TICKER=CIK arguments."""
+    """Parse CLI --cik TICKER=CIK or TICKER:CIK arguments."""
     result: dict[str, str] = {}
     for item in raw_overrides:
-        if "=" not in item:
-            raise ValueError(f"Invalid --cik format {item!r}; expected TICKER=CIK")
-        ticker, cik = item.split("=", 1)
-        ticker_clean = ticker.strip().upper()
-        if not ticker_clean:
-            raise ValueError(f"Empty ticker in --cik {item!r}")
-        result[ticker_clean] = normalize_cik(cik)
+        ticker, cik10 = _split_ticker_cik_pair(item, "--cik")
+        result[ticker] = cik10
     return result
 
 
@@ -442,9 +485,14 @@ def form_matches(form_type: str, watched_forms: set[str]) -> bool:
 def extract_recent_filings(
     submissions: dict[str, Any],
     watched_forms: set[str],
-    limit: int = 5,
+    limit: int | None = None,
+    seen_accessions: set[str] | None = None,
 ) -> list[dict[str, str]]:
-    """Extract matching filings from SEC submissions JSON ordered newest-first."""
+    """Extract matching filings from SEC submissions JSON ordered newest-first.
+
+    Filters out already-seen accessions BEFORE applying any optional limit so
+    filing bursts exceeding limit_per_ticker are never permanently skipped.
+    """
     recent = submissions.get("filings", {}).get("recent", {})
     forms = recent.get("form", [])
     accessions = recent.get("accessionNumber", [])
@@ -459,10 +507,13 @@ def extract_recent_filings(
         form = str(forms[idx]).strip()
         if not form_matches(form, watched_forms):
             continue
+        acc = str(accessions[idx]).strip()
+        if seen_accessions and acc in seen_accessions:
+            continue
         matched.append(
             {
                 "form": form,
-                "accessionNumber": str(accessions[idx]).strip(),
+                "accessionNumber": acc,
                 "filingDate": str(filing_dates[idx]).strip(),
                 "reportDate": str(report_dates[idx]).strip() if idx < len(report_dates) else "",
                 "primaryDocument": str(primary_docs[idx]).strip(),
@@ -471,9 +522,18 @@ def extract_recent_filings(
                 ),
             }
         )
-        if len(matched) >= limit:
+        if limit is not None and len(matched) >= limit:
             break
     return matched
+
+
+@dataclass(frozen=True)
+class DiffResult:
+    display_diff: str
+    added_text: str
+    added_lines: int
+    removed_lines: int
+    diff_truncated: bool
 
 
 def compute_unified_diff(
@@ -483,11 +543,11 @@ def compute_unified_diff(
     to_label: str,
     context_lines: int = 2,
     max_diff_lines: int = 120,
-) -> tuple[str, int, int]:
-    """Compute unified diff plus added/removed line counts."""
+) -> DiffResult:
+    """Compute unified diff, extracting full added lines BEFORE display truncation."""
     old_lines = old_text.splitlines()
     new_lines = new_text.splitlines()
-    diff_iter = list(
+    full_diff = list(
         difflib.unified_diff(
             old_lines,
             new_lines,
@@ -497,14 +557,27 @@ def compute_unified_diff(
             lineterm="",
         )
     )
-    added = sum(1 for ln in diff_iter if ln.startswith("+") and not ln.startswith("+++"))
-    removed = sum(1 for ln in diff_iter if ln.startswith("-") and not ln.startswith("---"))
-    if len(diff_iter) > max_diff_lines:
-        truncated = diff_iter[:max_diff_lines] + [
-            f"... [truncated {len(diff_iter) - max_diff_lines} diff lines]"
+    added_only_lines = [
+        ln[1:] for ln in full_diff if ln.startswith("+") and not ln.startswith("+++")
+    ]
+    removed_count = sum(
+        1 for ln in full_diff if ln.startswith("-") and not ln.startswith("---")
+    )
+    diff_truncated = len(full_diff) > max_diff_lines
+    if diff_truncated:
+        display_lines = full_diff[:max_diff_lines] + [
+            f"... [truncated {len(full_diff) - max_diff_lines} diff lines]"
         ]
-        return "\n".join(truncated), added, removed
-    return "\n".join(diff_iter), added, removed
+    else:
+        display_lines = full_diff
+
+    return DiffResult(
+        display_diff="\n".join(display_lines),
+        added_text="\n".join(added_only_lines),
+        added_lines=len(added_only_lines),
+        removed_lines=removed_count,
+        diff_truncated=diff_truncated,
+    )
 
 
 def score_triggers(text: str) -> dict[str, Any]:
@@ -589,6 +662,7 @@ class RunConfig:
     limit_per_ticker: int = 3
     min_interval_sec: float = 0.2
     max_diff_lines: int = 120
+    max_snapshot_chars: int | None = None
     extra_errors: list[str] = field(default_factory=list)
 
 
@@ -606,6 +680,8 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
     errors: list[dict[str, str]] = []
     alerts: list[dict[str, Any]] = []
     filings_processed = 0
+    tickers_succeeded = 0
+    remaining_unseen_total = 0
     max_severity = "NONE"
 
     for ticker in cfg.watchlist:
@@ -621,18 +697,26 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
             errors.append({"ticker": ticker_u, "cik": cik, "error": str(exc)})
             continue
 
-        recent_filings = extract_recent_filings(
-            submissions, watched_forms=cfg.forms, limit=cfg.limit_per_ticker
-        )
         t_state = tickers_state.setdefault(
             ticker_u, {"cik": cik, "seen_accessions": [], "last_by_form": {}}
         )
         seen_set = set(t_state.get("seen_accessions", []))
         last_by_form: dict[str, Any] = t_state.setdefault("last_by_form", {})
 
-        # Process oldest-to-newest among unseen filings so diffs chain cleanly
-        unseen = [f for f in reversed(recent_filings) if f["accessionNumber"] not in seen_set]
-        for filing in unseen:
+        # Filter out seen accessions BEFORE applying limit_per_ticker, then process
+        # unseen filings oldest-first up to limit_per_ticker so bursts are never dropped.
+        all_unseen_newest_first = extract_recent_filings(
+            submissions,
+            watched_forms=cfg.forms,
+            limit=None,
+            seen_accessions=seen_set,
+        )
+        unseen_oldest_first = list(reversed(all_unseen_newest_first))
+        batch = unseen_oldest_first[: cfg.limit_per_ticker]
+        remaining_unseen_total += max(0, len(unseen_oldest_first) - len(batch))
+
+        ticker_had_doc_error = False
+        for filing in batch:
             acc = filing["accessionNumber"]
             form = filing["form"]
             base_form = form.split("/", 1)[0].upper()
@@ -641,6 +725,7 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
             try:
                 raw_doc = client.fetch_document(cik, acc, doc)
             except Exception as exc:  # noqa: BLE001
+                ticker_had_doc_error = True
                 errors.append(
                     {"ticker": ticker_u, "cik": cik, "accession": acc, "error": str(exc)}
                 )
@@ -649,31 +734,52 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
             filings_processed += 1
             plain_text = strip_html(raw_doc)
             prev_snapshot = last_by_form.get(base_form)
-            prev_text = prev_snapshot.get("text", "") if isinstance(prev_snapshot, dict) else ""
+            has_baseline = isinstance(prev_snapshot, dict) and "text" in prev_snapshot
+            prev_text = str(prev_snapshot.get("text", "")) if has_baseline else ""
             prev_acc = (
-                prev_snapshot.get("accessionNumber", "baseline")
-                if isinstance(prev_snapshot, dict)
+                str(prev_snapshot.get("accessionNumber", "baseline"))
+                if has_baseline
                 else "baseline"
             )
 
-            diff_text, added_lines, removed_lines = compute_unified_diff(
-                prev_text,
-                plain_text,
+            # Symmetric snapshot capping: default None stores & compares full normalized text.
+            # If a cap is configured (or carried by a previously truncated snapshot), apply
+            # the exact same cap to BOTH prev_text and plain_text so unchanged tails never diff.
+            prev_cap = (
+                prev_snapshot.get("max_snapshot_chars")
+                if isinstance(prev_snapshot, dict) and prev_snapshot.get("truncated")
+                else None
+            )
+            effective_caps = [
+                c for c in (cfg.max_snapshot_chars, prev_cap) if isinstance(c, int) and c > 0
+            ]
+            compare_cap = min(effective_caps) if effective_caps else None
+
+            if compare_cap is not None:
+                prev_for_diff = prev_text[:compare_cap]
+                new_for_diff = plain_text[:compare_cap]
+                snapshot_truncated = len(plain_text) > compare_cap or bool(
+                    isinstance(prev_snapshot, dict) and prev_snapshot.get("truncated")
+                )
+            else:
+                prev_for_diff = prev_text
+                new_for_diff = plain_text
+                snapshot_truncated = False
+
+            diff_res = compute_unified_diff(
+                prev_for_diff,
+                new_for_diff,
                 from_label=f"{ticker_u}:{base_form}:{prev_acc}",
                 to_label=f"{ticker_u}:{form}:{acc}",
                 max_diff_lines=cfg.max_diff_lines,
             )
 
-            # Score triggers primarily on newly added lines (or full text on first baseline)
-            if prev_text:
-                added_only = "\n".join(
-                    ln[1:]
-                    for ln in diff_text.splitlines()
-                    if ln.startswith("+") and not ln.startswith("+++")
-                )
-                trigger_result = score_triggers(added_only or plain_text)
+            # Score triggers strictly on full added lines when a baseline exists
+            # (never fall back to plain_text when added_text is empty).
+            if has_baseline:
+                trigger_result = score_triggers(diff_res.added_text)
             else:
-                trigger_result = score_triggers(plain_text)
+                trigger_result = score_triggers(new_for_diff)
 
             sev = trigger_result["severity"]
             if SEVERITY_RANK[sev] > SEVERITY_RANK[max_severity]:
@@ -695,37 +801,68 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
                     "report_date": filing["reportDate"],
                     "primary_document": doc,
                     "url": filing_url,
-                    "previous_accession": prev_acc if prev_text else None,
-                    "added_lines": added_lines,
-                    "removed_lines": removed_lines,
+                    "previous_accession": prev_acc if has_baseline else None,
+                    "added_lines": diff_res.added_lines,
+                    "removed_lines": diff_res.removed_lines,
+                    "diff_truncated": diff_res.diff_truncated,
+                    "truncated": snapshot_truncated,
                     "score": trigger_result["score"],
                     "severity": sev,
                     "triggers": trigger_result["matches"],
-                    "unified_diff": diff_text,
+                    "unified_diff": diff_res.display_diff,
                 }
             )
 
             seen_set.add(acc)
             t_state["seen_accessions"] = sorted(seen_set)
+            if cfg.max_snapshot_chars is not None and cfg.max_snapshot_chars > 0:
+                persisted_text = plain_text[: cfg.max_snapshot_chars]
+                persisted_truncated = len(plain_text) > cfg.max_snapshot_chars
+            else:
+                persisted_text = plain_text
+                persisted_truncated = False
+
             last_by_form[base_form] = {
                 "accessionNumber": acc,
                 "filingDate": filing["filingDate"],
-                "text": plain_text[:200_000],
+                "text": persisted_text,
+                "truncated": persisted_truncated,
+                "max_snapshot_chars": cfg.max_snapshot_chars,
             }
+
+        if not ticker_had_doc_error:
+            tickers_succeeded += 1
 
     state["updated_at"] = datetime.now(timezone.utc).isoformat()
     if not cfg.dry_run:
         save_state(cfg.state_file, state)
 
+    tickers_requested = len(cfg.watchlist)
+    error_count = len(errors)
+    unresolved_count = len(unresolved)
+
+    if tickers_requested == 0 or (tickers_succeeded == 0 and (error_count > 0 or unresolved_count > 0)):
+        status = "error"
+    elif error_count > 0 or unresolved_count > 0:
+        status = "degraded"
+    else:
+        status = "ok"
+
     swarm_recommended = SEVERITY_RANK[max_severity] >= SEVERITY_RANK["HIGH"]
 
     return {
+        "status": status,
         "as_of_utc": datetime.now(timezone.utc).isoformat(),
         "dry_run": cfg.dry_run,
         "mock_mode": cfg.mock_dir is not None,
         "watchlist": [t.upper() for t in cfg.watchlist],
+        "tickers_requested": tickers_requested,
+        "tickers_succeeded": tickers_succeeded,
         "unresolved_tickers": unresolved,
+        "unresolved_count": unresolved_count,
+        "error_count": error_count,
         "filings_processed": filings_processed,
+        "remaining_unseen_filings": remaining_unseen_total,
         "max_severity": max_severity,
         "swarm_trigger_recommended": swarm_recommended,
         "alerts": alerts,
@@ -735,12 +872,12 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
 
 def format_human_report(result: dict[str, Any]) -> str:
     lines = [
-        f"Frontier OS SEC Diff | UTC: {result['as_of_utc']} | Max Severity: {result['max_severity']} | Swarm Trigger: {result['swarm_trigger_recommended']}",
-        f"Checked: {', '.join(result['watchlist'])} | New filings: {result['filings_processed']} | Dry-run: {result['dry_run']}",
+        f"Frontier OS SEC Diff | Status: {result['status'].upper()} | UTC: {result['as_of_utc']} | Max Severity: {result['max_severity']} | Swarm Trigger: {result['swarm_trigger_recommended']}",
+        f"Checked: {', '.join(result['watchlist'])} ({result['tickers_succeeded']}/{result['tickers_requested']} ok) | New filings: {result['filings_processed']} | Errors: {result['error_count']} | Unresolved: {result['unresolved_count']} | Dry-run: {result['dry_run']}",
     ]
     if result["unresolved_tickers"]:
         lines.append(
-            f"Unresolved tickers (pass --cik TICKER=CIK or ensure live SEC lookup): {', '.join(result['unresolved_tickers'])}"
+            f"Unresolved tickers (set {ENV_WATCHLIST_CIKS} or pass --cik TICKER:CIK): {', '.join(result['unresolved_tickers'])}"
         )
     for alert in result["alerts"]:
         trig_ids = ", ".join(t["rule_id"] for t in alert["triggers"]) or "none"
@@ -761,14 +898,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--watchlist",
         default=",".join(DEFAULT_WATCHLIST_CIKS.keys()),
-        help="Comma-separated ticker list (default: TSLA,NVDA,AMZN,MSFT,GOOGL). Add SPCX,ANT with --cik or live lookup.",
+        help="Comma-separated ticker list (default: TSLA,NVDA,AMZN,MSFT,GOOGL). Add SPCX,ANT via FRONTIER_WATCHLIST_CIKS, --cik, or live lookup.",
     )
     parser.add_argument(
         "--cik",
         action="append",
         default=[],
-        metavar="TICKER=CIK",
-        help="Explicit ticker-to-CIK mapping (repeatable, e.g. --cik SPCX=0001181412).",
+        metavar="TICKER:CIK",
+        help="Explicit ticker-to-CIK override (repeatable, TICKER:CIK or TICKER=CIK; overrides FRONTIER_WATCHLIST_CIKS).",
     )
     parser.add_argument(
         "--forms",
@@ -789,7 +926,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--limit-per-ticker",
         type=int,
         default=3,
-        help="Max recent matching filings inspected per ticker (default: 3).",
+        help="Max unseen matching filings processed per ticker per run (oldest-first, default: 3).",
+    )
+    parser.add_argument(
+        "--max-diff-lines",
+        type=int,
+        default=120,
+        help="Max unified diff lines included in display output (scoring always runs on full added lines).",
+    )
+    parser.add_argument(
+        "--max-snapshot-chars",
+        type=int,
+        default=None,
+        help="Optional symmetric character cap applied to both baseline and new filing text before diffing (default: uncapped).",
     )
     parser.add_argument(
         "--min-interval",
@@ -820,10 +969,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        cik_overrides = parse_cik_overrides(args.cik)
+        env_ciks = parse_env_watchlist_ciks(os.environ.get(ENV_WATCHLIST_CIKS))
+        cli_ciks = parse_cik_overrides(args.cik)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+
+    # CLI --cik overrides FRONTIER_WATCHLIST_CIKS env var
+    cik_overrides = {**env_ciks, **cli_ciks}
 
     watchlist = [t.strip().upper() for t in args.watchlist.split(",") if t.strip()]
     forms = {f.strip().upper() for f in args.forms.split(",") if f.strip()}
@@ -839,6 +992,8 @@ def main(argv: list[str] | None = None) -> int:
         mock_dir=mock_dir,
         limit_per_ticker=max(1, args.limit_per_ticker),
         min_interval_sec=max(0.0, args.min_interval),
+        max_diff_lines=max(1, args.max_diff_lines),
+        max_snapshot_chars=args.max_snapshot_chars,
     )
 
     result = run_monitor(cfg)
@@ -846,7 +1001,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, indent=2))
     else:
         print(format_human_report(result))
-    return 0
+
+    # Fail-closed exit code: return 2 on degraded or error runs so cron never mistakes
+    # an EDGAR outage or unresolved watchlist ticker for an ALL CLEAR pass.
+    return 0 if result["status"] == "ok" else 2
 
 
 if __name__ == "__main__":

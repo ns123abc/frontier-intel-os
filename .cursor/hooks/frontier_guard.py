@@ -2,7 +2,8 @@
 """Frontier Intel OS — Fail-Closed Cursor Security Guard.
 
 Enforces fail-closed execution policies for Cursor hooks:
-- beforeShellExecution: blocks destructive commands, force-push to main/master,
+- beforeShellExecution: blocks destructive commands (including path-qualified,
+  shell-escaped, sudo/command/env-wrapped binaries), force-push to main/master,
   remote pipe-to-shell execution, and unapproved secret exfiltration.
 - beforeMCPExecution: blocks unapproved secret exfiltration or credential dumps
   inside MCP tool invocations.
@@ -23,15 +24,34 @@ import sys
 from pathlib import Path
 from typing import Any
 
+# Reusable command boundary + wrapper + path-qualified / escaped binary prefix.
+# Matches e.g.: `rm`, `/bin/rm`, `/usr/bin/rm`, `\rm`, `'rm'`, `"rm"`,
+# `sudo /usr/bin/rm`, `command rm`, `env -i /bin/rm`, `env FOO=1 rm`.
+_CMD_BOUNDARY = r"(?:^|[;&|]\s*|\$\(\s*|`\s*)"
+_CMD_WRAPPERS = (
+    r"(?:(?:sudo|command|env|exec|nohup|nice|timeout\s+\S+)"
+    r"(?:\s+(?:-[ugCn]\s+\S+|--|-[a-zA-Z0-9=-]+|[A-Za-z_][A-Za-z0-9_]*=\S*))*\s+)*"
+)
+_BIN_QUALIFIER = r"(?:\\|(?:['\"]?/(?:[^\s;&|\"']*/)+)|['\"])?"
+
+
+def _bin(name_pattern: str) -> str:
+    return rf"{_BIN_QUALIFIER}(?:{name_pattern})['\"]?"
+
+
 # Shell commands that are unconditionally denied.
 DENIED_SHELL_PATTERNS: tuple[tuple[str, str], ...] = (
     (
         "destructive_root_delete",
-        r"(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force|--force\s+--recursive)\s+(?:/(?:\s|$|\*)|~/?(?:\s|$|\*)|\.\.(?:\s|$))",
+        rf"{_CMD_BOUNDARY}{_CMD_WRAPPERS}{_bin('rm')}\s+"
+        rf"(?=[^\n;&|]*(?:(?<=\s)-[a-zA-Z]*r[a-zA-Z]*(?:\s|$)|--recursive\b))"
+        rf"(?=[^\n;&|]*(?:(?<=\s)-[a-zA-Z]*f[a-zA-Z]*(?:\s|$)|--force\b))"
+        rf"[^\n;&|]*(?:\s+)['\"]?(?:/(?:\s|$|\*|['\"])|~/?(?:\s|$|\*|['\"])|\.\.(?:\s|$|['\"]))",
     ),
     (
         "destructive_disk_wipe",
-        r"\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=.*of=/dev/(?:sd|nvme|vd|disk)|shred\s+.*\/dev\/|wipefs)\b",
+        rf"{_CMD_BOUNDARY}{_CMD_WRAPPERS}"
+        rf"(?:{_bin(r'mkfs(?:\.[a-z0-9]+)?')}|{_bin('dd')}\s+if=.*of=/dev/(?:sd|nvme|vd|disk)|{_bin('shred')}\s+.*\/dev\/|{_bin('wipefs')})\b",
     ),
     (
         "fork_bomb",
@@ -39,31 +59,31 @@ DENIED_SHELL_PATTERNS: tuple[tuple[str, str], ...] = (
     ),
     (
         "force_push_main",
-        r"\bgit\s+push\b(?=[^\n;&|]*(?:--force(?:-with-lease)?|\s-f(?:\s|$)))(?=[^\n;&|]*\b(?:main|master)\b)",
+        rf"{_CMD_BOUNDARY}{_CMD_WRAPPERS}{_bin('git')}\s+push\b(?=[^\n;&|]*(?:--force(?:-with-lease)?|\s-f(?:\s|$)))(?=[^\n;&|]*\b(?:main|master)\b)",
     ),
     (
         "remote_pipe_to_shell",
-        r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z|da|k|c)?sh\b",
+        rf"{_bin('curl|wget')}\b[^\n|]*\|\s*{_CMD_WRAPPERS}{_bin(r'(?:ba|z|da|k|c)?sh')}\b",
     ),
     (
         "python_remote_exec",
-        r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:python3?|perl|ruby|node)\b",
+        rf"{_bin('curl|wget')}\b[^\n|]*\|\s*{_CMD_WRAPPERS}{_bin(r'python3?|perl|ruby|node')}\b",
     ),
     (
         "shell_exfiltration_upload",
-        r"\b(?:curl|wget)\b[^\n;&|]*(?:-d\s*@|--data(?:-[a-z]+)?\s*@|-F\s*[^=\s]+=@|-T\s+)[^\n;&|]*(?:\.env|\.ssh|id_rsa|id_ed25519|credentials|secrets?|\.pem|\.key)",
+        rf"{_bin('curl|wget')}\b[^\n;&|]*(?:-d\s*@|--data(?:-[a-z]+)?\s*@|-F\s*[^=\s]+=@|-T\s+)[^\n;&|]*(?:\.env|\.ssh|id_rsa|id_ed25519|credentials|secrets?|\.pem|\.key)",
     ),
     (
         "shell_exfiltration_nc_dns",
-        r"\b(?:nc|ncat|netcat|socat)\b[^\n;&|]*(?:/etc/shadow|\.env|\.ssh|id_rsa|id_ed25519|aws/credentials)",
+        rf"{_bin('nc|ncat|netcat|socat')}\b[^\n;&|]*(?:/etc/shadow|\.env|\.ssh|id_rsa|id_ed25519|aws/credentials)",
     ),
     (
         "shell_env_dump_exfil",
-        r"\b(?:printenv|env)\b[^\n|]*\|\s*(?:curl|wget|nc|ncat|netcat|base64\s*\|\s*curl)",
+        rf"{_bin('printenv|env')}\b[^\n|]*\|\s*{_CMD_WRAPPERS}(?:{_bin('curl|wget|nc|ncat|netcat')}|base64\s*\|\s*{_bin('curl')})",
     ),
     (
         "shell_read_sensitive_creds",
-        r"\b(?:cat|less|more|head|tail|sed|awk|grep|rg|cp|scp|rsync|tar|zip|base64)\b[^\n;&|]*(?:~?/\.ssh/(?:id_|config|authorized_keys)|~?/\.aws/credentials|~?/\.config/gcloud/credentials|/etc/shadow|(?:^|[\s/\"'])\.env(?:\.local|\.production|\.staging)?(?:[\s\"']|$))",
+        rf"{_bin('cat|less|more|head|tail|sed|awk|grep|rg|cp|scp|rsync|tar|zip|base64')}\b[^\n;&|]*(?:~?/\.ssh/(?:id_|config|authorized_keys)|~?/\.aws/credentials|~?/\.config/gcloud/credentials|/etc/shadow|(?:^|[\s/\"'])\.env(?:\.local|\.production|\.staging)?(?:[\s\"']|$))",
     ),
 )
 
