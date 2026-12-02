@@ -56,6 +56,10 @@ DEFAULT_USER_AGENT = "FrontierIntelOS/1.0 (research@frontier-intel-os.local)"
 DEFAULT_STATE_FILE = ".sec_diff_state.json"
 ENV_WATCHLIST_CIKS = "FRONTIER_WATCHLIST_CIKS"
 
+EXIT_OK = 0
+EXIT_ERROR = 2
+EXIT_DEGRADED = 3
+
 
 @dataclass(frozen=True)
 class TriggerRule:
@@ -703,17 +707,22 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
         seen_set = set(t_state.get("seen_accessions", []))
         last_by_form: dict[str, Any] = t_state.setdefault("last_by_form", {})
 
-        # Filter out seen accessions BEFORE applying limit_per_ticker, then process
-        # unseen filings oldest-first up to limit_per_ticker so bursts are never dropped.
+        # Filter out seen accessions BEFORE applying limit_per_ticker.
+        # When limit_per_ticker > 0 truncates a burst, select the NEWEST unseen filings
+        # (and process that window chronologically) so the newest merger 8-K is never
+        # deferred behind older filings; limit_per_ticker == 0 processes all unseen filings.
         all_unseen_newest_first = extract_recent_filings(
             submissions,
             watched_forms=cfg.forms,
             limit=None,
             seen_accessions=seen_set,
         )
-        unseen_oldest_first = list(reversed(all_unseen_newest_first))
-        batch = unseen_oldest_first[: cfg.limit_per_ticker]
-        remaining_unseen_total += max(0, len(unseen_oldest_first) - len(batch))
+        if cfg.limit_per_ticker > 0:
+            selected_newest_first = all_unseen_newest_first[: cfg.limit_per_ticker]
+        else:
+            selected_newest_first = all_unseen_newest_first
+        batch = list(reversed(selected_newest_first))
+        remaining_unseen_total += max(0, len(all_unseen_newest_first) - len(batch))
 
         ticker_had_doc_error = False
         for filing in batch:
@@ -822,13 +831,22 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
                 persisted_text = plain_text
                 persisted_truncated = False
 
-            last_by_form[base_form] = {
-                "accessionNumber": acc,
-                "filingDate": filing["filingDate"],
-                "text": persisted_text,
-                "truncated": persisted_truncated,
-                "max_snapshot_chars": cfg.max_snapshot_chars,
-            }
+            prev_date = (
+                str(prev_snapshot.get("filingDate", "")) if isinstance(prev_snapshot, dict) else ""
+            )
+            prev_acc_key = (
+                str(prev_snapshot.get("accessionNumber", ""))
+                if isinstance(prev_snapshot, dict)
+                else ""
+            )
+            if (filing["filingDate"], acc) >= (prev_date, prev_acc_key):
+                last_by_form[base_form] = {
+                    "accessionNumber": acc,
+                    "filingDate": filing["filingDate"],
+                    "text": persisted_text,
+                    "truncated": persisted_truncated,
+                    "max_snapshot_chars": cfg.max_snapshot_chars,
+                }
 
         if not ticker_had_doc_error:
             tickers_succeeded += 1
@@ -843,7 +861,7 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
 
     if tickers_requested == 0 or (tickers_succeeded == 0 and (error_count > 0 or unresolved_count > 0)):
         status = "error"
-    elif error_count > 0 or unresolved_count > 0:
+    elif error_count > 0 or unresolved_count > 0 or remaining_unseen_total > 0:
         status = "degraded"
     else:
         status = "ok"
@@ -873,7 +891,7 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
 def format_human_report(result: dict[str, Any]) -> str:
     lines = [
         f"Frontier OS SEC Diff | Status: {result['status'].upper()} | UTC: {result['as_of_utc']} | Max Severity: {result['max_severity']} | Swarm Trigger: {result['swarm_trigger_recommended']}",
-        f"Checked: {', '.join(result['watchlist'])} ({result['tickers_succeeded']}/{result['tickers_requested']} ok) | New filings: {result['filings_processed']} | Errors: {result['error_count']} | Unresolved: {result['unresolved_count']} | Dry-run: {result['dry_run']}",
+        f"Checked: {', '.join(result['watchlist'])} ({result['tickers_succeeded']}/{result['tickers_requested']} ok) | New filings: {result['filings_processed']} | Backlog: {result['remaining_unseen_filings']} | Errors: {result['error_count']} | Unresolved: {result['unresolved_count']} | Dry-run: {result['dry_run']}",
     ]
     if result["unresolved_tickers"]:
         lines.append(
@@ -926,7 +944,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--limit-per-ticker",
         type=int,
         default=3,
-        help="Max unseen matching filings processed per ticker per run (oldest-first, default: 3).",
+        help="Max unseen matching filings processed per ticker per run (newest window processed chronologically; 0 = unlimited, default: 3).",
     )
     parser.add_argument(
         "--max-diff-lines",
@@ -990,7 +1008,7 @@ def main(argv: list[str] | None = None) -> int:
         user_agent=args.user_agent,
         dry_run=args.dry_run,
         mock_dir=mock_dir,
-        limit_per_ticker=max(1, args.limit_per_ticker),
+        limit_per_ticker=max(0, args.limit_per_ticker),
         min_interval_sec=max(0.0, args.min_interval),
         max_diff_lines=max(1, args.max_diff_lines),
         max_snapshot_chars=args.max_snapshot_chars,
@@ -1002,9 +1020,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(format_human_report(result))
 
-    # Fail-closed exit code: return 2 on degraded or error runs so cron never mistakes
-    # an EDGAR outage or unresolved watchlist ticker for an ALL CLEAR pass.
-    return 0 if result["status"] == "ok" else 2
+    # Distinct fail-closed exit codes:
+    # 0 = ok (all tickers succeeded, 0 errors, 0 unresolved, 0 remaining unseen filings)
+    # 3 = degraded (partial success, unresolved ticker, or unseen filing backlog remaining)
+    # 2 = error (total outage / zero tickers succeeded / fatal failure)
+    if result["status"] == "ok":
+        return EXIT_OK
+    if result["status"] == "degraded":
+        return EXIT_DEGRADED
+    return EXIT_ERROR
 
 
 if __name__ == "__main__":

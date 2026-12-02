@@ -27,9 +27,14 @@ steps:
       python3 .cursor/skills/frontier-thinking/scripts/sec_diff.py
       --watchlist TSLA,NVDA,AMZN,MSFT,GOOGL,SPCX,ANT
       --json
+    # Exit codes: 0 = ok, 3 = degraded (partial success / unresolved ticker / unseen backlog),
+    # 2 = error (total outage / zero tickers succeeded / fatal failure).
+    # Continue downstream on 0 or 3 so degraded scans NEVER suppress a material alert or T-48h catalyst;
+    # fail closed and halt ONLY on exit 2 or unexpected non-0/3 exit codes.
     fail_closed: true
-    expected_exit_code: 0
-    expected_status: ok
+    allowed_exit_codes: [0, 3]
+    halt_on_exit_codes: [2]
+    allowed_statuses: [ok, degraded]
 
   - id: catalyst-tripwire-check
     name: Check active T-48h catalyst windows in dossiers/catalyst-calendar.md
@@ -40,9 +45,9 @@ steps:
     window_hours: 48
 
   - id: conditional-swarm
-    name: Dispatch 6-node frontier-thinking swarm ONLY on material delta or T-48h catalyst
+    name: Dispatch 6-node frontier-thinking swarm on material delta or T-48h catalyst (ok OR degraded)
     when: >-
-      steps.sec-edgar-diff.output.status == 'ok'
+      steps.sec-edgar-diff.output.status in ['ok', 'degraded']
       AND (
         steps.sec-edgar-diff.output.swarm_trigger_recommended == true
         OR steps.sec-edgar-diff.output.max_severity in ['HIGH', 'CRITICAL']
@@ -63,24 +68,33 @@ output:
     zero_meta_intro: true
     require_primary_citations: true
     timezone_display: "America/New_York"
+  all_clear_gate: >-
+    exit_code == 0
+    AND status == 'ok'
+    AND error_count == 0
+    AND unresolved_count == 0
+    AND remaining_unseen_filings == 0
+    AND max_severity not in ['HIGH', 'CRITICAL']
+    AND active_t48h_count == 0
   deliverables:
     - name: pre_market_brief
       description: Crisp max-3-line-per-block strike summary of SEC diffs, active T-48h tripwires, and falsification status.
     - name: x_alert_candidate
       condition: "material_delta_or_t48h_catalyst"
       description: Zero-escape-hatch single-post X alert candidate with exact filing accession, date, and metric delta.
-    - name: degraded_outage_alert
-      condition: "sec_diff_exit_code != 0 OR sec_diff_status != 'ok'"
-      description: Fail-closed outage or unresolved-CIK alert (never report ALL CLEAR on non-zero exit or degraded/error status).
+    - name: degraded_or_outage_alert
+      condition: "exit_code != 0 OR status != 'ok' OR remaining_unseen_filings > 0"
+      description: Explicit outage, unresolved-CIK, or unseen-filing-backlog warning (never report ALL CLEAR unless all_clear_gate passes).
 
 prompt: |
   Run the daily 6:30 AM ET Frontier Intel OS pre-market sweep:
-  1. Execute `python3 .cursor/skills/frontier-thinking/scripts/sec_diff.py --watchlist TSLA,NVDA,AMZN,MSFT,GOOGL,SPCX,ANT --json` (`sec_diff.py` automatically reads `FRONTIER_WATCHLIST_CIKS` in `TICKER:CIK,TICKER2:CIK2` or JSON `{"SPCX":"..."}` format; CLI `--cik` overrides env; never fabricate CIKs).
-  2. Inspect BOTH the process exit code AND the JSON `status` (`"ok"` | `"degraded"` | `"error"`), `error_count`, and `unresolved_count`:
-     - If exit code != 0 OR `status != "ok"`, DO NOT emit "ALL CLEAR". Immediately flag a fail-closed `DEGRADED` / `EDGAR OUTAGE` alert naming every failed or unresolved ticker and error message (still process any alerts returned in `degraded` mode).
+  1. Execute `python3 .cursor/skills/frontier-thinking/scripts/sec_diff.py --watchlist TSLA,NVDA,AMZN,MSFT,GOOGL,SPCX,ANT --json` (`sec_diff.py` reads `FRONTIER_WATCHLIST_CIKS` in `TICKER:CIK,TICKER2:CIK2` or JSON `{"SPCX":"..."}` format; `--cik` overrides env; never fabricate CIKs).
+  2. Inspect BOTH the process exit code (`0` = `ok`, `3` = `degraded`, `2` = `error`) AND JSON fields (`status`, `error_count`, `unresolved_count`, `remaining_unseen_filings`):
+     - If exit code == `2` (or any unexpected exit code outside `{0, 3}`) OR `status == "error"`: fail closed, halt swarm, and emit an `EDGAR OUTAGE / ERROR` alert detailing all errors.
+     - If exit code == `3` (`status == "degraded"`): DO NOT skip downstream evaluation—continue checking returned alerts and T-48h catalysts so unresolved `SPCX`/`ANT` CIKs or a transient single-ticker error NEVER suppress a `TSLA` CRITICAL alert—AND include a `DEGRADED` warning naming failed/unresolved tickers or `remaining_unseen_filings`.
   3. Cross-check `dossiers/catalyst-calendar.md` for any catalyst firing within 48 hours (`T-48h`).
-  4. ONLY if `swarm_trigger_recommended == true` (severity `HIGH` or `CRITICAL`) OR a `T-48h` catalyst is active, activate the `frontier-thinking` skill and run the 6-node parallel swarm (`primary-source-verifier`, `physics-silicon-architect`, `capital-structure-strategist`, `adversarial-red-team`, `breakthrough-inventor`, `x-signal-packager`).
+  4. Whenever `status in ("ok", "degraded")` AND (`swarm_trigger_recommended == true` OR `max_severity in ("HIGH", "CRITICAL")` OR a `T-48h` catalyst is active), activate the `frontier-thinking` skill and run the 6-node parallel swarm (`primary-source-verifier`, `physics-silicon-architect`, `capital-structure-strategist`, `adversarial-red-team`, `breakthrough-inventor`, `x-signal-packager`).
   5. Emit:
      - A crisp pre-market brief (STRICT MAX 3 LINES per block; lead with the highest-signal verified delta in Sentence 1; zero filler).
      - An X alert candidate ONLY when a material SEC diff or T-48h catalyst fired.
-  6. ONLY when exit code == 0 AND `status == "ok"` AND zero material filings AND zero T-48h catalysts fired, output a single 3-line "ALL CLEAR" status with next scheduled catalyst date and stop.
+  6. ONLY when exit code == `0` AND `status == "ok"` AND `error_count == 0` AND `unresolved_count == 0` AND `remaining_unseen_filings == 0` AND zero material filings AND zero T-48h catalysts fired, output a single 3-line "ALL CLEAR" status with next scheduled catalyst date and stop.

@@ -168,7 +168,7 @@ class TestSecDiff(unittest.TestCase):
                 },
             )
 
-            # Dry-run with unresolved ANT returns degraded (exit 2) and does NOT create state file
+            # Dry-run with unresolved ANT returns degraded (exit 3) and does NOT create state file
             rc, dry_report = _run_cli(
                 [
                     "--watchlist",
@@ -181,7 +181,7 @@ class TestSecDiff(unittest.TestCase):
                     "--json",
                 ]
             )
-            self.assertEqual(rc, 2)
+            self.assertEqual(rc, 3)
             self.assertEqual(dry_report["status"], "degraded")
             self.assertFalse(state_file.exists())
             self.assertTrue(dry_report["dry_run"])
@@ -421,16 +421,18 @@ class TestSecDiff(unittest.TestCase):
             self.assertIn("merger_ratio", trig_ids)
             self.assertIn("hsr_cfius_samr", trig_ids)
 
-    def test_fix2_filing_burst_exceeding_limit_is_never_dropped(self) -> None:
-        """Regression for Bugbot #2: filter seen_accessions BEFORE limit_per_ticker,
-        processing unseen filings oldest-first across consecutive runs."""
+    def test_fix2_filing_burst_prioritizes_newest_marks_degraded_and_never_drops(self) -> None:
+        """Regression for Bugbot #2 & follow-up #2: filter seen_accessions BEFORE limit_per_ticker,
+        prioritize newest unseen filings (processed chronologically within window) so a newest
+        CRITICAL 8-K is never deferred, mark remaining_unseen_filings > 0 as degraded (exit 3),
+        and support --limit-per-ticker 0 for unlimited draining."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             mock_dir = tmp_path / "mock_sec"
             mock_dir.mkdir()
             state_file = tmp_path / "state.json"
 
-            # 5 unseen filings newest-first (acc-05 down to acc-01), with critical alert on acc-05
+            # 5 unseen filings newest-first (acc-05 down to acc-01), with CRITICAL alert on newest acc-05
             filings = [
                 {
                     "form": "8-K",
@@ -462,33 +464,75 @@ class TestSecDiff(unittest.TestCase):
                 "--json",
             ]
 
+            # Run 1 selects newest 2 [05, 04], processes chronologically [04, 05] -> CRITICAL caught immediately,
+            # and remaining_unseen_filings == 3 marks status degraded (exit 3, never ok/ALL CLEAR).
             rc1, r1 = _run_cli(base_args)
-            self.assertEqual(rc1, 0)
+            self.assertEqual(rc1, 3)
+            self.assertEqual(r1["status"], "degraded")
             self.assertEqual([a["accession_number"] for a in r1["alerts"]], [
-                "0001628280-26-020001",
-                "0001628280-26-020002",
+                "0001628280-26-020004",
+                "0001628280-26-020005",
             ])
             self.assertEqual(r1["remaining_unseen_filings"], 3)
+            self.assertEqual(r1["max_severity"], "CRITICAL")
+            self.assertTrue(r1["swarm_trigger_recommended"])
 
+            # Run 2 drains next newest [03, 02] chronologically [02, 03], still degraded (1 left)
             rc2, r2 = _run_cli(base_args)
-            self.assertEqual(rc2, 0)
+            self.assertEqual(rc2, 3)
+            self.assertEqual(r2["status"], "degraded")
             self.assertEqual([a["accession_number"] for a in r2["alerts"]], [
+                "0001628280-26-020002",
                 "0001628280-26-020003",
-                "0001628280-26-020004",
             ])
             self.assertEqual(r2["remaining_unseen_filings"], 1)
 
+            # Run 3 drains final unseen [01] -> backlog cleared -> ok (exit 0)
             rc3, r3 = _run_cli(base_args)
             self.assertEqual(rc3, 0)
+            self.assertEqual(r3["status"], "ok")
             self.assertEqual([a["accession_number"] for a in r3["alerts"]], [
-                "0001628280-26-020005",
+                "0001628280-26-020001",
             ])
             self.assertEqual(r3["remaining_unseen_filings"], 0)
-            self.assertEqual(r3["max_severity"], "CRITICAL")
 
+            # Baseline last_by_form["8-K"] stayed pinned at newest acc-05 (not regressed to acc-01)
+            saved_state = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved_state["tickers"]["TSLA"]["last_by_form"]["8-K"]["accessionNumber"],
+                "0001628280-26-020005",
+            )
+
+            # Run 4: nothing left -> ok (exit 0)
             rc4, r4 = _run_cli(base_args)
             self.assertEqual(rc4, 0)
+            self.assertEqual(r4["status"], "ok")
             self.assertEqual(r4["filings_processed"], 0)
+
+            # Unlimited mode (--limit-per-ticker 0) drains all 5 in one chronological pass with exit 0
+            rc_all, r_all = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(tmp_path / "state_unlimited.json"),
+                    "--limit-per-ticker",
+                    "0",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_all, 0)
+            self.assertEqual(r_all["status"], "ok")
+            self.assertEqual(r_all["remaining_unseen_filings"], 0)
+            self.assertEqual([a["accession_number"] for a in r_all["alerts"]], [
+                "0001628280-26-020001",
+                "0001628280-26-020002",
+                "0001628280-26-020003",
+                "0001628280-26-020004",
+                "0001628280-26-020005",
+            ])
 
     def test_fix3_long_baseline_no_spurious_tail_diff(self) -> None:
         """Regression for Bugbot #3: >200k-char filings persist full text by default,
@@ -640,15 +684,16 @@ class TestSecDiff(unittest.TestCase):
             self.assertEqual(r4["alerts"][0]["added_lines"], 0)
             self.assertEqual(r4["alerts"][0]["score"], 0)
 
-    def test_fix4_total_and_partial_fetch_failures_return_nonzero_and_status(self) -> None:
-        """Regression for Bugbot #4: outages must never exit 0 or report status=ok."""
+    def test_fix4_distinct_exit_codes_and_degraded_surfaces_critical_alerts(self) -> None:
+        """Regression for Bugbot #4 & follow-up #1: distinct exit codes (0=ok, 3=degraded, 2=error),
+        and degraded scans still surface CRITICAL/HIGH alerts for swarm dispatch."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             mock_dir = tmp_path / "empty_mock_sec"
             mock_dir.mkdir()
             state_file = tmp_path / "state.json"
 
-            # All fetches fail (no CIK files present in mock_dir)
+            # 1) Total outage: 0 tickers succeed -> status=error, exit 2
             rc_err, rep_err = _run_cli(
                 [
                     "--watchlist",
@@ -665,17 +710,30 @@ class TestSecDiff(unittest.TestCase):
             self.assertEqual(rep_err["tickers_succeeded"], 0)
             self.assertEqual(rep_err["error_count"], 2)
 
-            # Partial failure: TSLA succeeds, NVDA fails -> degraded + exit 2
+            # 2) Partial failure + unresolved ticker alongside CRITICAL TSLA filing ->
+            # status=degraded, exit 3, AND CRITICAL alert + swarm_trigger_recommended=True!
             _write_mock_edgar(
                 mock_dir,
                 cik="0001318605",
-                filings=[],
-                documents={},
+                filings=[
+                    {
+                        "form": "8-K",
+                        "accessionNumber": "0001628280-26-099001",
+                        "filingDate": "2026-12-16",
+                        "primaryDocument": "tsla_merger.htm",
+                    }
+                ],
+                documents={
+                    "0001628280-26-099001_tsla_merger.htm": (
+                        "<html><body><p>Item 1.01 Definitive merger agreement at 3.7x exchange ratio "
+                        "addressing Nasdaq Rule 5640 and ASC 805 seasoning.</p></body></html>"
+                    )
+                },
             )
             rc_deg, rep_deg = _run_cli(
                 [
                     "--watchlist",
-                    "TSLA,NVDA",
+                    "TSLA,NVDA,ANT",
                     "--mock-dir",
                     str(mock_dir),
                     "--state-file",
@@ -683,10 +741,32 @@ class TestSecDiff(unittest.TestCase):
                     "--json",
                 ]
             )
-            self.assertEqual(rc_deg, 2)
+            self.assertEqual(rc_deg, 3)
             self.assertEqual(rep_deg["status"], "degraded")
             self.assertEqual(rep_deg["tickers_succeeded"], 1)
             self.assertEqual(rep_deg["error_count"], 1)
+            self.assertEqual(rep_deg["unresolved_count"], 1)
+            self.assertEqual(rep_deg["max_severity"], "CRITICAL")
+            self.assertTrue(rep_deg["swarm_trigger_recommended"])
+            self.assertEqual(len(rep_deg["alerts"]), 1)
+
+            # 3) Clean run with only resolved healthy ticker -> status=ok, exit 0
+            rc_ok, rep_ok = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_dir),
+                    "--state-file",
+                    str(state_file),
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(rep_ok["status"], "ok")
+            self.assertEqual(rep_ok["error_count"], 0)
+            self.assertEqual(rep_ok["unresolved_count"], 0)
+            self.assertEqual(rep_ok["remaining_unseen_filings"], 0)
 
     def test_fix5_env_watchlist_ciks_and_cli_override_precedence(self) -> None:
         """Regression for Bugbot #5: FRONTIER_WATCHLIST_CIKS supports TICKER:CIK and JSON,
@@ -781,6 +861,18 @@ class TestSecDiff(unittest.TestCase):
             self.assertEqual(rep_override["status"], "ok")
             self.assertEqual(rep_override["alerts"][0]["cik"], "0002130357")
             self.assertEqual(rep_override["alerts"][0]["triggers"][0]["rule_id"], "ninety_day_clause")
+
+    def test_automation_yaml_exit_code_and_all_clear_contract(self) -> None:
+        yaml_path = (
+            Path(__file__).resolve().parents[1]
+            / ".cursor"
+            / "automations"
+            / "daily-frontier-brief.yml"
+        )
+        content = yaml_path.read_text(encoding="utf-8")
+        self.assertIn("allowed_exit_codes: [0, 3]", content)
+        self.assertIn("status in ['ok', 'degraded']", content)
+        self.assertIn("remaining_unseen_filings == 0", content)
 
 
 if __name__ == "__main__":
