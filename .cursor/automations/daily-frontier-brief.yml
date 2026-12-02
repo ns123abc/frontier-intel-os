@@ -1,0 +1,75 @@
+# Frontier Intel OS — Declarative Daily 6:30 AM ET Automation Spec
+# Import into Cursor Cloud Automations via `/automate` or `cursor.com/automations`.
+version: 1
+name: daily-frontier-intel-brief
+description: >-
+  Daily pre-market SEC EDGAR diff scan, catalyst tripwire check, conditional
+  6-node frontier-thinking swarm trigger, and max-3-line brief + X alert draft.
+
+schedule:
+  cron: "30 6 * * *"
+  timezone: "America/New_York" # 6:30 AM ET (EST UTC-5 / EDT UTC-4)
+
+repository:
+  branch: main
+
+environment:
+  required_env:
+    - SEC_USER_AGENT
+  optional_env:
+    - FRONTIER_WATCHLIST_CIKS # e.g. "SPCX=0001181412,ANT=0002130357"
+
+steps:
+  - id: sec-edgar-diff
+    name: Poll SEC EDGAR submissions & score Frontier OS red-alert triggers
+    command: >-
+      python3 .cursor/skills/frontier-thinking/scripts/sec_diff.py
+      --watchlist TSLA,NVDA,AMZN,MSFT,GOOGL,SPCX,ANT
+      --json
+    fail_closed: true
+
+  - id: catalyst-tripwire-check
+    name: Check active T-48h catalyst windows in dossiers/catalyst-calendar.md
+    inputs:
+      - dossiers/catalyst-calendar.md
+      - dossiers/spacex-tesla-merger.md
+      - dossiers/openai-anthropic-aws-board.md
+    window_hours: 48
+
+  - id: conditional-swarm
+    name: Dispatch 6-node frontier-thinking swarm ONLY on material delta or T-48h catalyst
+    when: >-
+      steps.sec-edgar-diff.output.swarm_trigger_recommended == true
+      OR steps.sec-edgar-diff.output.max_severity in ['HIGH', 'CRITICAL']
+      OR steps.catalyst-tripwire-check.output.active_t48h_count > 0
+    skill: frontier-thinking
+    nodes:
+      - primary-source-verifier
+      - physics-silicon-architect
+      - capital-structure-strategist
+      - adversarial-red-team
+      - breakthrough-inventor
+      - x-signal-packager
+
+output:
+  format:
+    max_lines_per_block: 3
+    zero_meta_intro: true
+    require_primary_citations: true
+    timezone_display: "America/New_York"
+  deliverables:
+    - name: pre_market_brief
+      description: Crisp max-3-line-per-block strike summary of SEC diffs, active T-48h tripwires, and falsification status.
+    - name: x_alert_candidate
+      condition: "material_delta_or_t48h_catalyst"
+      description: Zero-escape-hatch single-post X alert candidate with exact filing accession, date, and metric delta.
+
+prompt: |
+  Run the daily 6:30 AM ET Frontier Intel OS pre-market sweep:
+  1. Execute `python3 .cursor/skills/frontier-thinking/scripts/sec_diff.py --watchlist TSLA,NVDA,AMZN,MSFT,GOOGL,SPCX,ANT --json` (pass any configured `--cik` overrides from `FRONTIER_WATCHLIST_CIKS`; never fabricate CIKs).
+  2. Cross-check `dossiers/catalyst-calendar.md` for any catalyst firing within 48 hours (`T-48h`).
+  3. ONLY if `swarm_trigger_recommended == true` (severity `HIGH` or `CRITICAL`) OR a `T-48h` catalyst is active, activate the `frontier-thinking` skill and run the 6-node parallel swarm (`primary-source-verifier`, `physics-silicon-architect`, `capital-structure-strategist`, `adversarial-red-team`, `breakthrough-inventor`, `x-signal-packager`).
+  4. Emit:
+     - A crisp pre-market brief (STRICT MAX 3 LINES per block; lead with the highest-signal verified delta in Sentence 1; zero filler).
+     - An X alert candidate ONLY when a material SEC diff or T-48h catalyst fired.
+  5. If zero material filings and zero T-48h catalysts fired, output a single 3-line "ALL CLEAR" status with next scheduled catalyst date and stop.
