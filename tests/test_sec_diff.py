@@ -43,19 +43,20 @@ def _write_mock_edgar(
     company_tickers: dict[str, dict[str, object]] | None = None,
 ) -> None:
     cik10 = sec_diff.normalize_cik(cik)
+    recent_obj: dict[str, list[str]] = {
+        "form": [f["form"] for f in filings],
+        "accessionNumber": [f["accessionNumber"] for f in filings],
+        "filingDate": [f["filingDate"] for f in filings],
+        "reportDate": [f.get("reportDate", f["filingDate"]) for f in filings],
+        "primaryDocument": [f["primaryDocument"] for f in filings],
+        "primaryDocDescription": [f.get("desc", f["form"]) for f in filings],
+    }
+    if any("acceptanceDateTime" in f for f in filings):
+        recent_obj["acceptanceDateTime"] = [f.get("acceptanceDateTime", "") for f in filings]
     payload = {
         "cik": cik10,
         "name": f"Mock Issuer {cik10}",
-        "filings": {
-            "recent": {
-                "form": [f["form"] for f in filings],
-                "accessionNumber": [f["accessionNumber"] for f in filings],
-                "filingDate": [f["filingDate"] for f in filings],
-                "reportDate": [f.get("reportDate", f["filingDate"]) for f in filings],
-                "primaryDocument": [f["primaryDocument"] for f in filings],
-                "primaryDocDescription": [f.get("desc", f["form"]) for f in filings],
-            }
-        },
+        "filings": {"recent": recent_obj},
     }
     (mock_dir / f"CIK{cik10}.json").write_text(json.dumps(payload), encoding="utf-8")
 
@@ -861,6 +862,152 @@ class TestSecDiff(unittest.TestCase):
             self.assertEqual(rep_override["status"], "ok")
             self.assertEqual(rep_override["alerts"][0]["cik"], "0002130357")
             self.assertEqual(rep_override["alerts"][0]["triggers"][0]["rule_id"], "ninety_day_clause")
+
+    def test_same_day_8k_snapshot_pin_uses_acceptance_datetime_and_edgar_order(self) -> None:
+        """Regression: same-day 8-Ks from different filing agents (smaller accession prefix
+        accepted later) must pin the later-accepted filing via acceptanceDateTime AND via
+        EDGAR submissions recent-array order when acceptanceDateTime is absent."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # Case 1: acceptanceDateTime present — later-accepted 0000950170-... (< 0001628280-...)
+            mock_ts = tmp_path / "mock_with_ts"
+            mock_ts.mkdir()
+            filings_with_ts = [
+                {
+                    "form": "8-K",
+                    "accessionNumber": "0000950170-26-010001",
+                    "filingDate": "2026-12-16",
+                    "acceptanceDateTime": "2026-12-16T21:15:00.000Z",
+                    "primaryDocument": "later_8k.htm",
+                },
+                {
+                    "form": "8-K",
+                    "accessionNumber": "0001628280-26-080001",
+                    "filingDate": "2026-12-16",
+                    "acceptanceDateTime": "2026-12-16T14:00:00.000Z",
+                    "primaryDocument": "earlier_8k.htm",
+                },
+            ]
+            docs = {
+                "0001628280-26-080001_earlier_8k.htm": "<html><body><p>Morning 8-K update.</p></body></html>",
+                "0000950170-26-010001_later_8k.htm": "<html><body><p>Evening 8-K merger update.</p></body></html>",
+            }
+            _write_mock_edgar(mock_ts, cik="0001318605", filings=filings_with_ts, documents=docs)
+
+            # 1a) Single run (both processed chronologically: earlier then later)
+            state_single = tmp_path / "state_ts_single.json"
+            rc_s, rep_s = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_ts),
+                    "--state-file",
+                    str(state_single),
+                    "--limit-per-ticker",
+                    "2",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_s, 0)
+            self.assertEqual(rep_s["status"], "ok")
+            pin_single = json.loads(state_single.read_text(encoding="utf-8"))["tickers"]["TSLA"][
+                "last_by_form"
+            ]["8-K"]
+            self.assertEqual(pin_single["accessionNumber"], "0000950170-26-010001")
+            self.assertEqual(pin_single["acceptance_datetime"], "2026-12-16T21:15:00.000+00:00")
+
+            # 1b) Multi-run backfill (Run 1 processes later, Run 2 backfills earlier)
+            state_split = tmp_path / "state_ts_split.json"
+            rc_1, rep_1 = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_ts),
+                    "--state-file",
+                    str(state_split),
+                    "--limit-per-ticker",
+                    "1",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_1, 3)
+            self.assertEqual(rep_1["alerts"][0]["accession_number"], "0000950170-26-010001")
+
+            rc_2, rep_2 = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_ts),
+                    "--state-file",
+                    str(state_split),
+                    "--limit-per-ticker",
+                    "1",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_2, 0)
+            self.assertEqual(rep_2["alerts"][0]["accession_number"], "0001628280-26-080001")
+            pin_split = json.loads(state_split.read_text(encoding="utf-8"))["tickers"]["TSLA"][
+                "last_by_form"
+            ]["8-K"]
+            self.assertEqual(pin_split["accessionNumber"], "0000950170-26-010001")
+
+            # Case 2: acceptanceDateTime ABSENT — tie-break via EDGAR recent array index (0 = newest)
+            mock_no_ts = tmp_path / "mock_no_ts"
+            mock_no_ts.mkdir()
+            filings_no_ts = [
+                {
+                    "form": "8-K",
+                    "accessionNumber": "0000950170-26-010001",
+                    "filingDate": "2026-12-16",
+                    "primaryDocument": "later_8k.htm",
+                },
+                {
+                    "form": "8-K",
+                    "accessionNumber": "0001628280-26-080001",
+                    "filingDate": "2026-12-16",
+                    "primaryDocument": "earlier_8k.htm",
+                },
+            ]
+            _write_mock_edgar(mock_no_ts, cik="0001318605", filings=filings_no_ts, documents=docs)
+
+            state_nots = tmp_path / "state_nots.json"
+            rc_n1, _ = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_no_ts),
+                    "--state-file",
+                    str(state_nots),
+                    "--limit-per-ticker",
+                    "1",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_n1, 3)
+            rc_n2, _ = _run_cli(
+                [
+                    "--watchlist",
+                    "TSLA",
+                    "--mock-dir",
+                    str(mock_no_ts),
+                    "--state-file",
+                    str(state_nots),
+                    "--limit-per-ticker",
+                    "1",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_n2, 0)
+            pin_nots = json.loads(state_nots.read_text(encoding="utf-8"))["tickers"]["TSLA"][
+                "last_by_form"
+            ]["8-K"]
+            self.assertEqual(pin_nots["accessionNumber"], "0000950170-26-010001")
 
     def test_automation_yaml_exit_code_and_all_clear_contract(self) -> None:
         yaml_path = (

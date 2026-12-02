@@ -486,6 +486,64 @@ def form_matches(form_type: str, watched_forms: set[str]) -> bool:
     return base in watched_forms
 
 
+def normalize_acceptance_datetime(raw_value: str | None) -> str:
+    """Normalize SEC EDGAR acceptanceDateTime to canonical UTC ISO-8601 string."""
+    if not raw_value:
+        return ""
+    cleaned = str(raw_value).strip()
+    if not cleaned:
+        return ""
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt.isoformat(timespec="milliseconds")
+    except ValueError:
+        return cleaned
+
+
+def _is_filing_at_least_as_recent(
+    filing_date: str,
+    acceptance_datetime: str,
+    accession_number: str,
+    prev_snapshot: dict[str, Any] | None,
+    recent_rank: dict[str, int],
+) -> bool:
+    """Return True if the candidate filing is at least as recent as prev_snapshot.
+
+    Ranks recency by:
+    1. filingDate (YYYY-MM-DD) when dates differ.
+    2. Normalized UTC acceptanceDateTime when both filings have one on the same day.
+    3. Exact EDGAR submissions `recent` array position (index 0 = newest) as tie-breaker
+       when both accessions appear in the current submissions response.
+    4. Fallback tuple `(acceptance_datetime or filing_date, filing_date, accession_number)`.
+    """
+    if not isinstance(prev_snapshot, dict):
+        return True
+
+    prev_date = str(prev_snapshot.get("filingDate", "")).strip()
+    prev_acc = str(prev_snapshot.get("accessionNumber", "")).strip()
+    prev_accept = normalize_acceptance_datetime(prev_snapshot.get("acceptance_datetime"))
+    cand_accept = normalize_acceptance_datetime(acceptance_datetime)
+
+    if filing_date != prev_date:
+        return filing_date > prev_date
+
+    if cand_accept and prev_accept and cand_accept != prev_accept:
+        return cand_accept > prev_accept
+
+    if accession_number in recent_rank and prev_acc in recent_rank:
+        return recent_rank[accession_number] <= recent_rank[prev_acc]
+
+    return (cand_accept or filing_date, filing_date, accession_number) >= (
+        prev_accept or prev_date,
+        prev_date,
+        prev_acc,
+    )
+
+
 def extract_recent_filings(
     submissions: dict[str, Any],
     watched_forms: set[str],
@@ -501,6 +559,7 @@ def extract_recent_filings(
     forms = recent.get("form", [])
     accessions = recent.get("accessionNumber", [])
     filing_dates = recent.get("filingDate", [])
+    acceptance_dts = recent.get("acceptanceDateTime", [])
     report_dates = recent.get("reportDate", [])
     primary_docs = recent.get("primaryDocument", [])
     descriptions = recent.get("primaryDocDescription", [])
@@ -514,11 +573,13 @@ def extract_recent_filings(
         acc = str(accessions[idx]).strip()
         if seen_accessions and acc in seen_accessions:
             continue
+        raw_accept = str(acceptance_dts[idx]).strip() if idx < len(acceptance_dts) else ""
         matched.append(
             {
                 "form": form,
                 "accessionNumber": acc,
                 "filingDate": str(filing_dates[idx]).strip(),
+                "acceptanceDateTime": normalize_acceptance_datetime(raw_accept),
                 "reportDate": str(report_dates[idx]).strip() if idx < len(report_dates) else "",
                 "primaryDocument": str(primary_docs[idx]).strip(),
                 "primaryDocDescription": (
@@ -707,6 +768,13 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
         seen_set = set(t_state.get("seen_accessions", []))
         last_by_form: dict[str, Any] = t_state.setdefault("last_by_form", {})
 
+        # Track exact EDGAR submissions `recent` array position (index 0 = newest)
+        # across all accessions for same-day tie-breaking when acceptanceDateTime is absent.
+        raw_recent_accessions = submissions.get("filings", {}).get("recent", {}).get("accessionNumber", [])
+        recent_rank: dict[str, int] = {
+            str(a).strip(): idx for idx, a in enumerate(raw_recent_accessions) if str(a).strip()
+        }
+
         # Filter out seen accessions BEFORE applying limit_per_ticker.
         # When limit_per_ticker > 0 truncates a burst, select the NEWEST unseen filings
         # (and process that window chronologically) so the newest merger 8-K is never
@@ -807,6 +875,7 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
                     "form": form,
                     "accession_number": acc,
                     "filing_date": filing["filingDate"],
+                    "acceptance_datetime": filing.get("acceptanceDateTime", ""),
                     "report_date": filing["reportDate"],
                     "primary_document": doc,
                     "url": filing_url,
@@ -831,18 +900,17 @@ def run_monitor(cfg: RunConfig) -> dict[str, Any]:
                 persisted_text = plain_text
                 persisted_truncated = False
 
-            prev_date = (
-                str(prev_snapshot.get("filingDate", "")) if isinstance(prev_snapshot, dict) else ""
-            )
-            prev_acc_key = (
-                str(prev_snapshot.get("accessionNumber", ""))
-                if isinstance(prev_snapshot, dict)
-                else ""
-            )
-            if (filing["filingDate"], acc) >= (prev_date, prev_acc_key):
+            if _is_filing_at_least_as_recent(
+                filing_date=filing["filingDate"],
+                acceptance_datetime=filing.get("acceptanceDateTime", ""),
+                accession_number=acc,
+                prev_snapshot=prev_snapshot if isinstance(prev_snapshot, dict) else None,
+                recent_rank=recent_rank,
+            ):
                 last_by_form[base_form] = {
                     "accessionNumber": acc,
                     "filingDate": filing["filingDate"],
+                    "acceptance_datetime": filing.get("acceptanceDateTime", ""),
                     "text": persisted_text,
                     "truncated": persisted_truncated,
                     "max_snapshot_chars": cfg.max_snapshot_chars,
